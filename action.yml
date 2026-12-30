@@ -1,0 +1,71 @@
+name: 'SYZYGY MTC-CA Offline Dual-PQC Verifier'
+description: 'Verify IETF draft-ietf-plants-merkle-tree-certs-09 Dual-PQC Merkle Tree Certificates (ML-DSA-87 + SLH-DSA-SHAKE-256s), deterministic RFC 6962 inclusion proofs, and emit SARIF 2.1.0 / CycloneDX 1.6 CBOM.'
+author: 'Syzygy Holdings B.V.'
+branding:
+  icon: 'lock'
+  color: 'purple'
+
+inputs:
+  command:
+    description: 'CLI subcommand to run (selftest or verify)'
+    required: false
+    default: 'selftest'
+  bundle-path:
+    description: 'Path to issued MTC bundle JSON (for verify)'
+    required: false
+    default: ''
+  expected-domain:
+    description: 'Optional RFC 9525 concrete hostname to verify against certificate SANs'
+    required: false
+    default: ''
+  sarif-out:
+    description: 'Optional output path for OASIS SARIF 2.1.0 JSON report'
+    required: false
+    default: ''
+  cbom-out:
+    description: 'Optional output path for OWASP CycloneDX 1.6 CBOM JSON'
+    required: false
+    default: ''
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js 24
+      uses: actions/setup-node@v4
+      with:
+        node-version: '24'
+    - name: Install @syzygy-pqc/mtc-ca dependency
+      shell: bash
+      run: |
+        cd "${{ github.action_path }}"
+        npm ci --omit=dev --no-audit --no-fund || npm install --omit=dev --no-audit --no-fund
+    - name: Execute MTC-CA Dual-PQC Verification
+      shell: bash
+      env:
+        FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+        CMD: ${{ inputs.command }}
+        BUNDLE_PATH: ${{ inputs.bundle-path }}
+        EXPECTED_DOMAIN: ${{ inputs.expected-domain }}
+        SARIF_OUT: ${{ inputs.sarif-out }}
+        CBOM_OUT: ${{ inputs.cbom-out }}
+      run: |
+        set -euo pipefail
+        BIN="${{ github.action_path }}/bin/mtc-ca.mjs"
+        if [ "$CMD" = "verify" ]; then
+          DOMAIN_ARGS=()
+          if [ -n "$EXPECTED_DOMAIN" ]; then
+            DOMAIN_ARGS+=(--domain "$EXPECTED_DOMAIN")
+          fi
+          node "$BIN" verify "$BUNDLE_PATH" "${DOMAIN_ARGS[@]}" --json
+          if [ -n "$SARIF_OUT" ]; then
+            node "$BIN" verify "$BUNDLE_PATH" "${DOMAIN_ARGS[@]}" --sarif > "$SARIF_OUT"
+          fi
+        else
+          node "$BIN" selftest --json
+          if [ -n "$SARIF_OUT" ]; then
+            node "$BIN" selftest --sarif > "$SARIF_OUT"
+          fi
+        fi
+        if [ -n "$CBOM_OUT" ]; then
+          node "$BIN" selftest --cbom > "$CBOM_OUT"
+        fi

@@ -1,4 +1,4 @@
-# Security Policy
+# Security Policy — `@syzygy-pqc/mtc-ca`
 
 ## Supported Versions
 
@@ -6,25 +6,17 @@
 
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
-| `1.0.x` | Yes | Current production release (`draft-ietf-plants-merkle-tree-certs-09`, Dual-PQC FIPS 204 ML-DSA-87 + FIPS 205 SLH-DSA-SHAKE-256s Signed Tree Heads, RFC 6962 domain-separated Merkle proofs) |
-| `< 1.0` | No | Upgrade to `1.0.0` or later |
+| `1.1.x` | Yes | Current release (`draft-ietf-plants-merkle-tree-certs-09`, Dual-PQC STH, deterministic `(leafIndex, treeSize)` path binding, `mtc-bin` compact binary framing, RFC 9162 consistency proofs, RFC 9525 SAN verification) |
+| `< 1.1` | No | Upgrade to `1.1.0` (fixes `leafIndex` / `landmarkId` / `spec` verifier binding) |
 
 ## Cryptographic & Supply-Chain Guarantees
 
-1. **Minimal Dependency Footprint**: Runtime dependencies are strictly limited to `@noble/post-quantum` (audited pure JS FIPS 204 / FIPS 205 primitives) and Node.js 22 built-ins (`node:crypto`).
-2. **RFC 6962 / IETF MTC Domain Separation**: Leaf hashes are prefixed with `0x00` (`H(0x00 || canonicalLeafBytes)`) and internal Merkle tree nodes are prefixed with `0x01` (`H(0x01 || left || right)`), preventing second-preimage leaf/internal-node confusion attacks.
-3. **Dual-PQC Algorithm Diversity**: Every Signed Tree Head (Landmark) carries **both** a lattice-based **FIPS 204 `ML-DSA-87`** signature (4,627 B) and a stateless hash-based **FIPS 205 `SLH-DSA-SHAKE-256s`** signature (29,792 B). Offline verification requires both signatures to pass simultaneously.
-4. **Timing-Safe Root Comparison**: Reconstructed Merkle tree roots are compared against the signed Landmark `rootHashHex` using `crypto.timingSafeEqual`.
-5. **100% Offline Verification & Zero Telemetry**: All certificate proof verification, tree construction, and Dual-PQC signature checks execute locally with zero outbound network calls, eliminating OCSP responder tracking and CRL privacy leaks.
+1. **Minimal Dependency Footprint (1 Audited Package):** Runtime dependencies are strictly limited to `@noble/post-quantum` (`^0.8.0`, audited pure-JS FIPS 204 / FIPS 205 primitives) and Node.js `>=22` built-in `node:crypto`.
+2. **RFC 6962 / RFC 9162 Domain Separation & Deterministic Path Binding:** Leaf hashes use `0x00` prefix and internal nodes use `0x01` prefix. Sibling left/right directions are derived strictly from `(leafIndex, treeSize)` rather than prover-supplied flags, and `0 <= leafIndex < issuedLeafCount`, `landmarkId`, and `spec` are enforced before accepting any certificate.
+3. **Dual-PQC Algorithm Diversity:** Every Signed Tree Head requires both **FIPS 204 `ML-DSA-87`** (`4,627 B`) and **FIPS 205 `SLH-DSA-SHAKE-256s`** (`29,792 B`) signatures to verify simultaneously.
+4. **Timing-Safe Root Comparison:** Merkle root and consistency proof comparisons use `crypto.timingSafeEqual`.
+5. **100% Offline Verification:** Zero outbound network calls during verification.
 
 ## Reporting a Vulnerability
 
-If you discover a cryptographic verification bypass, Merkle proof collision bug, canonicalization flaw, or signature parsing issue:
-
-1. **Do NOT open a public GitHub issue** for unpatched security vulnerabilities.
-2. Submit a private report via **GitHub Security Advisories** at:
-   `https://github.com/arrowv14342492abdoul-ship-it/syzygy-mtc-ca/security/advisories/new`
-3. Include:
-   - Affected `@syzygy-pqc/mtc-ca` version and Node.js version
-   - Minimal sanitized proof bundle or test vector reproducing the issue (never include production CA private keys)
-4. We aim to acknowledge reports within **48 hours** and release a verified fix with regression tests within **7 days** for critical findings.
+Submit a private report via GitHub Security Advisories at `https://github.com/arrowv14342492abdoul-ship-it/syzygy-mtc-ca/security/advisories/new` or contact `security@syzygy-pqc.eu`.

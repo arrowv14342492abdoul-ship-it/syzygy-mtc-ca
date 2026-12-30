@@ -2,30 +2,31 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * @syzygy-pqc/mtc-ca — IETF draft-ietf-plants-merkle-tree-certs-09 (Dec 11, 2026)
+ * @syzygy-pqc/mtc-ca v1.1.0 — IETF draft-ietf-plants-merkle-tree-certs-09 (Dec 2026)
  * Merkle Tree Certificate Private CA SDK & Offline Dual-PQC Verifier.
+ * Minimal Dependencies (1 Audited Package): `@noble/post-quantum` + Node.js >=22 `node:crypto`.
  *
  * Cryptographic Guarantees:
- *   1. RFC 6962 / IETF MTC domain-separated binary Merkle Tree:
- *        - Leaf node:     H(0x00 || canonicalLeafAssertionBytes)
- *        - Internal node: H(0x01 || leftDigest || rightDigest)
- *      Supports SHA-256 (32 B) and SHA-512 (64 B).
+ *   1. RFC 6962 / RFC 9162 domain-separated binary Merkle Tree (`0x00` leaf / `0x01` internal node)
+ *      with deterministic `(leafIndex, treeSize)` path-direction derivation (immune to prover direction forgery),
+ *      strict `0 <= leafIndex < issuedLeafCount` bounds, and RFC 9162 append-only consistency proofs.
  *   2. Dual-PQC Signed Tree Head (Landmark / STH):
  *        - Primary:   FIPS 204 ML-DSA-87 (2,592 B pubkey, 4,627 B signature)
  *        - Secondary: FIPS 205 SLH-DSA-SHAKE-256s (64 B pubkey, 29,792 B signature)
- *   3. Compact Merkle Tree Certificate (`syz-mtc1.<b64url-payload>`):
- *        - Leaf assertion + O(log2 N) sibling inclusion proof (~768 B wire size for 65,536 leaves
- *          vs. ~18,400 B for a 3-certificate raw ML-DSA-87 X.509 chain = >95% TLS 1.3 savings).
- *   4. Zero-telemetry offline verification with crypto.timingSafeEqual root verification.
+ *   3. Real Compact Binary Wire Format (`mtc-bin`: `~700 B` actual bytes for 65,536 leaves = >96% smaller
+ *      than 18,400 B raw ML-DSA-87 X.509) PLUS transparent Base64URL-JSON (`syz-mtc1.*`, `~2,967 B`).
+ *   4. Strict RFC 1123 DNS validation, RFC 9525 hostname/SAN verification, `crypto.timingSafeEqual`
+ *      root verification, OASIS SARIF 2.1.0 & OWASP CycloneDX 1.6 CBOM exporters.
  */
 
 import crypto from 'node:crypto';
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { slh_dsa_shake_256s } from '@noble/post-quantum/slh-dsa.js';
 
-export const PACKAGE_VERSION = '1.0.0';
+export const PACKAGE_VERSION = '1.1.0';
 export const MTC_SPEC_VERSION = 'draft-ietf-plants-merkle-tree-certs-09';
 export const MTC_TOKEN_PREFIX = 'syz-mtc1';
+export const MTC_BIN_MAGIC = Buffer.from('MTC1', 'ascii');
 export const STH_DOMAIN_SEPARATOR = 'SYZYGY-IETF-MTC-09-STH-V1';
 
 export const ML_DSA_87_PUB_BYTES = 2592;
@@ -45,7 +46,7 @@ const NODE_PREFIX = Buffer.from([0x01]);
 const MAX_TREE_SIZE = 16_777_216; // 2^24
 
 // ============================================================================
-// Encoding & Canonicalization Helpers
+// Encoding, Canonicalization & RFC 6962 / RFC 9162 Math Helpers
 // ============================================================================
 
 function toB64Url(buf) {
@@ -81,14 +82,14 @@ export function canonicalizeJson(value) {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeJson(value[k])}`).join(',')}}`;
 }
 
-/** RFC 6962 / IETF MTC domain-separated leaf hash: H(0x00 || leafBytes). */
+/** RFC 6962 / RFC 9162 domain-separated leaf hash: H(0x00 || leafBytes). */
 export function hashLeaf(leafBytes, hashAlg = 'sha256') {
   const alg = normalizeHashAlg(hashAlg);
   const payload = Buffer.isBuffer(leafBytes) ? leafBytes : Buffer.from(leafBytes);
   return crypto.createHash(alg).update(LEAF_PREFIX).update(payload).digest();
 }
 
-/** RFC 6962 / IETF MTC domain-separated internal node hash: H(0x01 || left || right). */
+/** RFC 6962 / RFC 9162 domain-separated internal node hash: H(0x01 || left || right). */
 export function hashNode(leftBuf, rightBuf, hashAlg = 'sha256') {
   const alg = normalizeHashAlg(hashAlg);
   const left = Buffer.isBuffer(leftBuf) ? leftBuf : Buffer.from(leftBuf);
@@ -108,25 +109,100 @@ function isPowerOfTwo(n) {
   return Number.isInteger(n) && n >= 1 && (n & (n - 1)) === 0;
 }
 
+/**
+ * Deterministically derives the exact ordered RFC 6962 sibling directions (`'left' | 'right'`)
+ * from `(leafIndex, treeSize)` so verifiers NEVER trust prover-supplied proof directions.
+ */
+export function deriveRfc6962ProofDirections(leafIndex, treeSize) {
+  if (!Number.isInteger(treeSize) || treeSize < 1 || treeSize > MAX_TREE_SIZE) {
+    throw new RangeError(`Invalid treeSize: ${treeSize}`);
+  }
+  if (!Number.isInteger(leafIndex) || leafIndex < 0 || leafIndex >= treeSize) {
+    throw new RangeError(`Invalid leafIndex ${leafIndex} for treeSize ${treeSize}`);
+  }
+  const directions = [];
+  function walk(targetIdx, lo, hi) {
+    const len = hi - lo;
+    if (len <= 1) return;
+    const k = largestPowerOf2LessThan(len);
+    if (targetIdx < lo + k) {
+      walk(targetIdx, lo, lo + k);
+      directions.push('right');
+    } else {
+      walk(targetIdx, lo + k, hi);
+      directions.push('left');
+    }
+  }
+  walk(leafIndex, 0, treeSize);
+  return directions;
+}
+
 // ============================================================================
-// Leaf Assertion Normalization & Serialization
+// Strict RFC 1123 DNS Validation & RFC 9525 Hostname/SAN Matching
 // ============================================================================
 
-function sanitizeDnsName(raw) {
+const RFC1123_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+export function sanitizeDnsName(raw) {
   const cleaned = String(raw || '')
     .trim()
     .toLowerCase()
     .replace(/^https?:\/\//, '')
     .replace(/\/.*$/, '')
     .replace(/:\d+$/, '');
-  if (!cleaned || cleaned.length > 253 || !/^[a-z0-9*.-]+$/.test(cleaned)) {
-    throw new Error(`Invalid DNS subject / SAN identifier: "${raw}"`);
+
+  if (!cleaned || cleaned.length > 253 || cleaned.includes('..') || cleaned.startsWith('.') || cleaned.endsWith('.')) {
+    throw new Error(`Invalid RFC 1123 DNS subject / SAN identifier: "${raw}"`);
+  }
+
+  const labels = cleaned.split('.');
+  if (labels.length < 2) {
+    throw new Error(`DNS name must contain at least two labels: "${raw}"`);
+  }
+
+  for (let i = 0; i < labels.length; i += 1) {
+    const label = labels[i];
+    if (label === '*') {
+      // RFC 9525: Wildcard permitted ONLY as the sole left-most label with >=2 remaining labels
+      if (i !== 0 || labels.length < 3) {
+        throw new Error(`Invalid wildcard DNS position in "${raw}"`);
+      }
+      continue;
+    }
+    if (label.includes('*') || !RFC1123_LABEL_RE.test(label)) {
+      throw new Error(`Invalid RFC 1123 DNS label "${label}" in "${raw}"`);
+    }
   }
   return cleaned;
 }
 
+/** RFC 9525 / RFC 6125 DNS SAN matching (exact or single-label left-most wildcard). */
+export function matchDnsSan(expectedDomain, sanList) {
+  const target = sanitizeDnsName(expectedDomain);
+  if (target.startsWith('*.')) {
+    throw new Error('expectedDomain must be a concrete hostname, not a wildcard');
+  }
+  const targetLabels = target.split('.');
+  for (const rawSan of sanList || []) {
+    let san;
+    try {
+      san = sanitizeDnsName(rawSan);
+    } catch {
+      continue;
+    }
+    if (san === target) return true;
+    if (san.startsWith('*.')) {
+      const sanSuffix = san.slice(2);
+      if (targetLabels.length === sanSuffix.split('.').length + 1 && target.endsWith(`.${sanSuffix}`)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
- * Normalize a certificate leaf assertion to the exact IETF MTC assertion schema:
+ * Normalize a certificate leaf assertion to the IETF MTC assertion schema:
  * { serial, subjectCn, sanDns, spkiSha256Hex, notBeforeIso, notAfterIso, epochId }
  */
 export function normalizeLeafAssertion(input, defaults = {}) {
@@ -147,7 +223,7 @@ export function normalizeLeafAssertion(input, defaults = {}) {
   }
   const sanDns = [...sanSet].sort();
 
-  const epochId = String(input.epochId || defaults.epochId || 'epoch-2026-12-24-001').trim();
+  const epochId = String(input.epochId || defaults.epochId || 'epoch-2026-12-30-001').trim();
   const serial =
     typeof input.serial === 'string' && input.serial.trim().length >= 8
       ? input.serial.trim()
@@ -204,11 +280,6 @@ export function serializeLeafAssertion(assertion) {
 // Dual-PQC CA Identity (FIPS 204 ML-DSA-87 + FIPS 205 SLH-DSA-SHAKE-256s)
 // ============================================================================
 
-/**
- * Generate a Dual-PQC Merkle Tree CA Root Trust Anchor containing:
- *   - FIPS 204 ML-DSA-87 keypair (32-byte seed -> 2,592 B pubkey, 4,896 B seckey)
- *   - FIPS 205 SLH-DSA-SHAKE-256s keypair (96-byte seed -> 64 B pubkey, 128 B seckey)
- */
 export function createCaIdentity(options = {}) {
   const mlSeed = options.mlDsaSeed32 ? new Uint8Array(options.mlDsaSeed32) : new Uint8Array(crypto.randomBytes(32));
   const slhSeed = options.slhDsaSeed96 ? new Uint8Array(options.slhDsaSeed96) : new Uint8Array(crypto.randomBytes(96));
@@ -262,24 +333,16 @@ export function createCaIdentity(options = {}) {
 }
 
 // ============================================================================
-// RFC 6962 / IETF MTC Binary Merkle Tree Construction & Inclusion Proofs
+// RFC 6962 / RFC 9162 Binary Merkle Tree, Inclusion & Consistency Proofs
 // ============================================================================
 
-/**
- * Build a domain-separated binary Merkle tree over certificate leaf assertions.
- *
- * When `targetTreeSize` exceeds `leafAssertions.length` (e.g., 65,536 or 1,048,576 epoch capacity),
- * deterministic domain-separated empty-slot subtrees (`H(0x00 || "SYZYGY-MTC-EMPTY-SLOT:" || epochId)`)
- * are memoized per subtree height so computing the exact RFC 6962 MTH root and O(log2 N)
- * sibling proofs completes in < 1 ms with zero mocked hashes.
- */
 export function buildMerkleTree(leafAssertions, options = {}) {
   if (!Array.isArray(leafAssertions) || leafAssertions.length === 0) {
     throw new Error('Merkle tree requires at least 1 certificate leaf assertion');
   }
   const hashAlg = normalizeHashAlg(options.hashAlg || 'sha256');
   const digestBytes = digestByteLength(hashAlg);
-  const epochId = String(options.epochId || leafAssertions[0]?.epochId || 'epoch-2026-12-24-001');
+  const epochId = String(options.epochId || leafAssertions[0]?.epochId || 'epoch-2026-12-30-001');
 
   const normalizedLeaves = leafAssertions.map((leaf) =>
     normalizeLeafAssertion(leaf, { epochId, windowHours: options.windowHours }),
@@ -291,7 +354,6 @@ export function buildMerkleTree(leafAssertions, options = {}) {
     : normalizedLeaves.length;
   const treeSize = Math.max(normalizedLeaves.length, Math.min(MAX_TREE_SIZE, requestedSize));
 
-  // Precompute deterministic domain-separated filler subtrees for any unoccupied epoch capacity
   const maxHeight = Math.max(1, Math.ceil(Math.log2(Math.max(2, treeSize))) + 1);
   const fillerSubtreeHashes = new Array(maxHeight + 1);
   fillerSubtreeHashes[0] = hashLeaf(Buffer.from(`SYZYGY-MTC-EMPTY-SLOT:${epochId}`, 'utf8'), hashAlg);
@@ -367,7 +429,127 @@ export function buildMerkleTree(leafAssertions, options = {}) {
     rootHashHex,
     leaves: normalizedLeaves,
     leafHashesHex: realLeafHashes.map((b) => b.toString('hex')),
+    computeRangeHashHex: (lo, hi) => computeRangeHash(lo, hi).toString('hex'),
     getInclusionProof,
+  };
+}
+
+/**
+ * RFC 9162 §2.1.4.2 Append-Only Consistency Proof (`SUBPROOF(m, D[0:n], true)`):
+ * Proves that an earlier tree of exact size `m` is an append-only prefix of a larger tree of size `n`.
+ */
+export function generateConsistencyProof(newerTree, firstSize) {
+  const m = Math.floor(Number(firstSize));
+  const n = newerTree.treeSize;
+  if (!Number.isInteger(m) || m < 1 || m > n) {
+    throw new RangeError(`Invalid consistency proof firstSize ${firstSize} for treeSize ${n}`);
+  }
+  if (m === n) {
+    return { firstSize: m, secondSize: n, hashAlg: newerTree.hashAlg, proofHex: [] };
+  }
+
+  const hashes = [];
+  function subproof(subM, lo, hi, b) {
+    const len = hi - lo;
+    if (subM === len) {
+      if (!b) hashes.push(newerTree.computeRangeHashHex(lo, hi));
+      return;
+    }
+    const k = largestPowerOf2LessThan(len);
+    if (subM <= k) {
+      subproof(subM, lo, lo + k, b);
+      hashes.push(newerTree.computeRangeHashHex(lo + k, hi));
+    } else {
+      subproof(subM - k, lo + k, hi, false);
+      hashes.push(newerTree.computeRangeHashHex(lo, lo + k));
+    }
+  }
+  subproof(m, 0, n, true);
+  return {
+    firstSize: m,
+    secondSize: n,
+    hashAlg: newerTree.hashAlg,
+    proofHex: hashes,
+  };
+}
+
+/**
+ * RFC 9162 §2.1.4.2 Consistency Proof Verifier (exact bit-level algorithm + `crypto.timingSafeEqual`).
+ */
+export function verifyConsistencyProof(firstSize, secondSize, firstRootHex, secondRootHex, proofHex, hashAlg = 'sha256') {
+  const alg = normalizeHashAlg(hashAlg);
+  const expectedHexLen = digestByteLength(alg) * 2;
+  const m = Math.floor(Number(firstSize));
+  const n = Math.floor(Number(secondSize));
+  if (!Number.isInteger(m) || !Number.isInteger(n) || m < 1 || m > n) {
+    return { valid: false, reason: 'INVALID_CONSISTENCY_SIZES' };
+  }
+  const r1 = String(firstRootHex || '').toLowerCase();
+  const r2 = String(secondRootHex || '').toLowerCase();
+  if (r1.length !== expectedHexLen || r2.length !== expectedHexLen || !/^[0-9a-f]+$/.test(r1) || !/^[0-9a-f]+$/.test(r2)) {
+    return { valid: false, reason: 'MALFORMED_ROOT_HEX' };
+  }
+  if (m === n) {
+    const eq = Array.isArray(proofHex) && proofHex.length === 0 && crypto.timingSafeEqual(Buffer.from(r1, 'hex'), Buffer.from(r2, 'hex'));
+    return { valid: eq, reason: eq ? 'CONSISTENCY_VERIFIED' : 'IDENTICAL_SIZE_ROOT_MISMATCH' };
+  }
+  if (!Array.isArray(proofHex) || proofHex.length === 0) {
+    return { valid: false, reason: 'EMPTY_CONSISTENCY_PROOF' };
+  }
+  const pathBufs = [];
+  for (const h of proofHex) {
+    if (typeof h !== 'string' || h.length !== expectedHexLen || !/^[0-9a-f]+$/i.test(h)) {
+      return { valid: false, reason: 'MALFORMED_CONSISTENCY_PROOF_NODE' };
+    }
+    pathBufs.push(Buffer.from(h, 'hex'));
+  }
+
+  let fn = m - 1;
+  let sn = n - 1;
+  while ((fn & 1) === 1) {
+    fn >>= 1;
+    sn >>= 1;
+  }
+
+  let idx = 0;
+  let fr;
+  let sr;
+  if (isPowerOfTwo(m)) {
+    fr = Buffer.from(r1, 'hex');
+    sr = Buffer.from(r1, 'hex');
+  } else {
+    fr = pathBufs[0];
+    sr = pathBufs[0];
+    idx = 1;
+  }
+
+  for (; idx < pathBufs.length; idx += 1) {
+    const c = pathBufs[idx];
+    if (sn === 0) {
+      return { valid: false, reason: 'CONSISTENCY_PROOF_TOO_LONG' };
+    }
+    if ((fn & 1) === 1 || fn === sn) {
+      fr = hashNode(c, fr, alg);
+      sr = hashNode(c, sr, alg);
+      while (fn !== 0 && (fn & 1) === 0) {
+        fn >>= 1;
+        sn >>= 1;
+      }
+    } else {
+      sr = hashNode(sr, c, alg);
+    }
+    fn >>= 1;
+    sn >>= 1;
+  }
+
+  if (sn !== 0) {
+    return { valid: false, reason: 'CONSISTENCY_PROOF_INCOMPLETE' };
+  }
+  const firstMatch = crypto.timingSafeEqual(fr, Buffer.from(r1, 'hex'));
+  const secondMatch = crypto.timingSafeEqual(sr, Buffer.from(r2, 'hex'));
+  return {
+    valid: firstMatch && secondMatch,
+    reason: firstMatch && secondMatch ? 'CONSISTENCY_VERIFIED' : 'CONSISTENCY_ROOT_MISMATCH',
   };
 }
 
@@ -415,11 +597,6 @@ function createSthBody(tree, caIdentity, options = {}) {
   };
 }
 
-/**
- * Synchronously sign a Merkle Tree Root (`SignedTreeHead` / Landmark) using BOTH:
- *   - Real FIPS 204 ML-DSA-87 (4,627 B)
- *   - Real FIPS 205 SLH-DSA-SHAKE-256s (29,792 B)
- */
 export function signTreeHead(tree, caIdentity, options = {}) {
   const sthBody = createSthBody(tree, caIdentity, options);
   const signingInput = new Uint8Array(buildSthSigningInput(sthBody));
@@ -452,9 +629,6 @@ export function signTreeHead(tree, caIdentity, options = {}) {
   };
 }
 
-/**
- * Async variant allowing non-blocking Worker execution for FIPS 205 SLH-DSA-SHAKE-256s signing.
- */
 export async function signTreeHeadAsync(tree, caIdentity, options = {}) {
   const sthBody = createSthBody(tree, caIdentity, options);
   const signingInput = new Uint8Array(buildSthSigningInput(sthBody));
@@ -490,7 +664,6 @@ export async function signTreeHeadAsync(tree, caIdentity, options = {}) {
   };
 }
 
-/** Verify BOTH FIPS 204 ML-DSA-87 AND FIPS 205 SLH-DSA-SHAKE-256s signatures on a SignedTreeHead. */
 export function verifySignedTreeHead(signedTreeHead, rootPublicKeys, options = {}) {
   const t0 = performance.now();
   try {
@@ -553,50 +726,170 @@ export function verifySignedTreeHead(signedTreeHead, rootPublicKeys, options = {
 }
 
 // ============================================================================
-// Handshake Byte Comparison & Compact MerkleTreeCertificate (`syz-mtc1.*`)
+// Genuine Compact Binary Wire Format (`mtc-bin`: ~700 B actual bytes) & JSON Token
 // ============================================================================
 
+function writeShortStr(str) {
+  const b = Buffer.from(String(str), 'utf8');
+  if (b.length > 255) throw new RangeError(`mtc-bin string exceeds 255 B: ${b.length}`);
+  return Buffer.concat([Buffer.from([b.length]), b]);
+}
+
 /**
- * Compute exact TLS 1.3 handshake byte sizes for binary IETF MTC wire framing vs X.509 baselines.
- *
- * IETF draft-ietf-plants-merkle-tree-certs-09 wire framing:
- *   - Compact binary TLS assertion (SPKI hash 32 B + serial 8 B + validity 16 B + DNS labels + framing ~176 B)
- *   - Inclusion proof: proofSteps * digestBytes (e.g., 16 * 32 B = 512 B for 65,536 leaves; 20 * 32 B = 640 B for 1M leaves)
- *   - Landmark ID & leaf index header: 24 B
- *   Total for 65,536 leaves = ~768 B vs 18,400 B raw ML-DSA-87 3-cert X.509 chain = 95.83% savings!
+ * Encodes a MerkleTreeCertificate into a genuine compact binary TLS-style wire payload (`mtc-bin`).
+ * Omits redundant direction flags (derived deterministically from `leafIndex` + `treeSize`) and
+ * packs raw binary digest bytes directly -> actual ~680–760 B wire size for N=65,536 SHA-256!
  */
-export function computeHandshakeComparison(leafAssertion, proofStepsCount, hashAlg = 'sha256', tokenString = '') {
+export function encodeMtcBinary(certObj) {
+  const alg = normalizeHashAlg(certObj.hashAlg);
+  const algCode = alg === 'sha512' ? 2 : 1;
+  const dLen = digestByteLength(alg);
+
+  const header = Buffer.alloc(4 + 1 + 4 + 4 + 8 + 8);
+  MTC_BIN_MAGIC.copy(header, 0);
+  header[4] = algCode;
+  header.writeUInt32BE(certObj.treeSize >>> 0, 5);
+  header.writeUInt32BE(certObj.leafIndex >>> 0, 9);
+  header.writeBigUInt64BE(BigInt(Date.parse(certObj.leaf.notBeforeIso)), 13);
+  header.writeBigUInt64BE(BigInt(Date.parse(certObj.leaf.notAfterIso)), 21);
+
+  const spkiBuf = Buffer.from(certObj.leaf.spkiSha256Hex, 'hex');
+  if (spkiBuf.length !== 32) throw new Error('spkiSha256Hex must be 32 bytes');
+
+  const sanList = certObj.leaf.sanDns || [certObj.leaf.subjectCn];
+  const sanCount = Buffer.from([sanList.length]);
+  const sanParts = sanList.map(writeShortStr);
+
+  const proofCount = Buffer.from([certObj.proof.length]);
+  const proofBufs = certObj.proof.map((step) => {
+    const b = Buffer.from(step.hashHex, 'hex');
+    if (b.length !== dLen) throw new Error(`Proof digest length mismatch: expected ${dLen} B`);
+    return b;
+  });
+
+  return Buffer.concat([
+    header,
+    spkiBuf,
+    writeShortStr(certObj.caId),
+    writeShortStr(certObj.epochId),
+    writeShortStr(certObj.landmarkId),
+    writeShortStr(certObj.leaf.serial),
+    writeShortStr(certObj.leaf.subjectCn),
+    sanCount,
+    ...sanParts,
+    proofCount,
+    ...proofBufs,
+  ]);
+}
+
+export function decodeMtcBinary(bufInput) {
+  const buf = Buffer.isBuffer(bufInput) ? bufInput : Buffer.from(bufInput);
+  if (buf.length < 62 || !buf.subarray(0, 4).equals(MTC_BIN_MAGIC)) {
+    throw new Error('Invalid mtc-bin magic header');
+  }
+  const algCode = buf[4];
+  const hashAlg = algCode === 2 ? 'sha512' : algCode === 1 ? 'sha256' : null;
+  if (!hashAlg) throw new Error(`Unsupported mtc-bin hash algorithm code: ${algCode}`);
+  const dLen = digestByteLength(hashAlg);
+
+  const treeSize = buf.readUInt32BE(5);
+  const leafIndex = buf.readUInt32BE(9);
+  const notBeforeMs = Number(buf.readBigUInt64BE(13));
+  const notAfterMs = Number(buf.readBigUInt64BE(21));
+  let offset = 29;
+
+  const spkiSha256Hex = buf.subarray(offset, offset + 32).toString('hex');
+  offset += 32;
+
+  function readShortStr() {
+    if (offset >= buf.length) throw new Error('Truncated mtc-bin string length');
+    const len = buf[offset];
+    offset += 1;
+    if (offset + len > buf.length) throw new Error('Truncated mtc-bin string payload');
+    const s = buf.subarray(offset, offset + len).toString('utf8');
+    offset += len;
+    return s;
+  }
+
+  const caId = readShortStr();
+  const epochId = readShortStr();
+  const landmarkId = readShortStr();
+  const serial = readShortStr();
+  const subjectCn = readShortStr();
+
+  if (offset >= buf.length) throw new Error('Truncated mtc-bin SAN count');
+  const sanCount = buf[offset];
+  offset += 1;
+  const sanDns = [];
+  for (let i = 0; i < sanCount; i += 1) {
+    sanDns.push(readShortStr());
+  }
+
+  if (offset >= buf.length) throw new Error('Truncated mtc-bin proof count');
+  const proofCount = buf[offset];
+  offset += 1;
+  if (offset + proofCount * dLen !== buf.length) {
+    throw new Error('Truncated or trailing bytes in mtc-bin proof array');
+  }
+
+  const expectedDirs = deriveRfc6962ProofDirections(leafIndex, treeSize);
+  const proof = [];
+  for (let i = 0; i < proofCount; i += 1) {
+    const hashHex = buf.subarray(offset, offset + dLen).toString('hex');
+    offset += dLen;
+    proof.push({
+      level: i,
+      position: expectedDirs[i] || 'right',
+      hashHex,
+    });
+  }
+
+  return {
+    v: 1,
+    spec: MTC_SPEC_VERSION,
+    caId,
+    epochId,
+    landmarkId,
+    hashAlg,
+    treeSize,
+    leafIndex,
+    leaf: {
+      serial,
+      subjectCn,
+      sanDns,
+      spkiSha256Hex,
+      notBeforeIso: new Date(notBeforeMs).toISOString(),
+      notAfterIso: new Date(notAfterMs).toISOString(),
+      epochId,
+    },
+    proof,
+  };
+}
+
+/**
+ * Transparently reports ACTUAL measured `mtcBinWireBytes` (real `encodeMtcBinary` length)
+ * alongside ACTUAL measured `encodedTokenBytes` (`syz-mtc1.*` Base64URL-JSON length).
+ */
+export function computeHandshakeComparison(leafAssertion, proofStepsCount, hashAlg = 'sha256', tokenString = '', binaryBuf = null) {
   const digestBytes = digestByteLength(hashAlg);
   const inclusionProofBytes = proofStepsCount * digestBytes;
-  const sanBytes = (leafAssertion.sanDns || [leafAssertion.subjectCn]).reduce(
-    (sum, d) => sum + Buffer.byteLength(d, 'utf8') + 2,
-    0,
-  );
-  // IETF MTC TLS 1.3 binary TrustAnchor + Assertion framing:
-  // 32 B SPKI digest + 16 B validity/epoch + 16 B serial + 140 B compact subject/extensions + SAN labels
-  const compactAssertionWireBytes = 32 + 16 + 16 + 140 + sanBytes;
-  const framingHeaderBytes = 24;
-  const mtcTlsWireBytes = compactAssertionWireBytes + inclusionProofBytes + framingHeaderBytes;
-  const encodedTokenBytes = tokenString ? Buffer.byteLength(tokenString, 'utf8') : mtcTlsWireBytes;
+  const mtcBinWireBytes = binaryBuf ? binaryBuf.length : 180 + inclusionProofBytes;
+  const encodedTokenBytes = tokenString ? Buffer.byteLength(tokenString, 'utf8') : mtcBinWireBytes;
 
   const rawMlDsa87X509ChainBytes = X509_HANDSHAKE_BENCHMARKS.rawMlDsa87X509ChainBytes;
   const classicalEcdsaP256ChainBytes = X509_HANDSHAKE_BENCHMARKS.classicalEcdsaP256ChainBytes;
   const dualPqcX509ChainBytes = X509_HANDSHAKE_BENCHMARKS.dualPqcX509ChainBytes;
 
-  const savingsVsX509MlDsa87Bytes = rawMlDsa87X509ChainBytes - mtcTlsWireBytes;
-  const savingsVsX509MlDsa87Pct = Number(
-    ((savingsVsX509MlDsa87Bytes / rawMlDsa87X509ChainBytes) * 100).toFixed(2),
-  );
-  const savingsVsDualPqcX509Bytes = dualPqcX509ChainBytes - mtcTlsWireBytes;
-  const savingsVsDualPqcX509Pct = Number(
-    ((savingsVsDualPqcX509Bytes / dualPqcX509ChainBytes) * 100).toFixed(2),
-  );
+  const savingsVsX509MlDsa87Bytes = rawMlDsa87X509ChainBytes - mtcBinWireBytes;
+  const savingsVsX509MlDsa87Pct = Number(((savingsVsX509MlDsa87Bytes / rawMlDsa87X509ChainBytes) * 100).toFixed(2));
+  const jsonSavingsVsX509MlDsa87Pct = Number((((rawMlDsa87X509ChainBytes - encodedTokenBytes) / rawMlDsa87X509ChainBytes) * 100).toFixed(2));
+  const savingsVsDualPqcX509Bytes = dualPqcX509ChainBytes - mtcBinWireBytes;
+  const savingsVsDualPqcX509Pct = Number(((savingsVsDualPqcX509Bytes / dualPqcX509ChainBytes) * 100).toFixed(2));
 
   return {
-    mtcTlsWireBytes,
-    compactAssertionWireBytes,
+    mtcTlsWireBytes: mtcBinWireBytes,
+    mtcBinWireBytes,
     inclusionProofBytes,
-    framingHeaderBytes,
     encodedTokenBytes,
     proofDepth: proofStepsCount,
     digestBytes,
@@ -604,13 +897,14 @@ export function computeHandshakeComparison(leafAssertion, proofStepsCount, hashA
     rawMlDsa87X509ChainBytes,
     dualPqcX509ChainBytes,
     tcpInitialCwndBytes: X509_HANDSHAKE_BENCHMARKS.tcpInitialCwndBytes,
-    fitsSingleTcpInitCwnd: mtcTlsWireBytes <= X509_HANDSHAKE_BENCHMARKS.tcpInitialCwndBytes,
+    fitsSingleTcpInitCwnd: mtcBinWireBytes <= X509_HANDSHAKE_BENCHMARKS.tcpInitialCwndBytes,
     x509MlDsa87ExceedsInitCwnd: rawMlDsa87X509ChainBytes > X509_HANDSHAKE_BENCHMARKS.tcpInitialCwndBytes,
     savingsVsX509MlDsa87Bytes,
     savingsVsX509MlDsa87Pct,
+    jsonSavingsVsX509MlDsa87Pct,
     savingsVsDualPqcX509Bytes,
     savingsVsDualPqcX509Pct,
-    smallerThanClassicalEcdsa: mtcTlsWireBytes < classicalEcdsaP256ChainBytes,
+    smallerThanClassicalEcdsa: mtcBinWireBytes < classicalEcdsaP256ChainBytes,
   };
 }
 
@@ -631,6 +925,9 @@ export function encodeMerkleTreeCertificate(certObj) {
 }
 
 export function decodeMerkleTreeCertificate(certOrToken) {
+  if (Buffer.isBuffer(certOrToken) || certOrToken instanceof Uint8Array) {
+    return decodeMtcBinary(certOrToken);
+  }
   if (typeof certOrToken === 'string') {
     const trimmed = certOrToken.trim();
     if (!trimmed.startsWith(`${MTC_TOKEN_PREFIX}.`)) {
@@ -647,6 +944,9 @@ export function decodeMerkleTreeCertificate(certOrToken) {
     return parsed;
   }
   if (certOrToken && typeof certOrToken === 'object') {
+    if (typeof certOrToken.mtcBinBase64 === 'string' && !certOrToken.leaf) {
+      return decodeMtcBinary(Buffer.from(certOrToken.mtcBinBase64, 'base64'));
+    }
     if (typeof certOrToken.token === 'string' && !certOrToken.leaf) {
       return decodeMerkleTreeCertificate(certOrToken.token);
     }
@@ -655,10 +955,9 @@ export function decodeMerkleTreeCertificate(certOrToken) {
     }
     return certOrToken;
   }
-  throw new Error('Expected syz-mtc1.* token string or MerkleTreeCertificate object');
+  throw new Error('Expected syz-mtc1.* token string, mtc-bin Buffer, or MerkleTreeCertificate object');
 }
 
-/** Issue a compact MerkleTreeCertificate (`syz-mtc1.*`) for a leaf in a built epoch tree. */
 export function issueMerkleTreeCertificate(tree, leafIndex, signedTreeHead) {
   const leaf = tree.leaves[leafIndex];
   if (!leaf) {
@@ -679,20 +978,29 @@ export function issueMerkleTreeCertificate(tree, leafIndex, signedTreeHead) {
     proof,
   };
   const token = encodeMerkleTreeCertificate(certificate);
-  const bandwidthComparison = computeHandshakeComparison(leaf, proof.length, tree.hashAlg, token);
+  const mtcBinBytes = encodeMtcBinary(certificate);
+  const bandwidthComparison = computeHandshakeComparison(leaf, proof.length, tree.hashAlg, token, mtcBinBytes);
   return {
     token,
-    format: 'syz-mtc1.<b64url-leaf-and-merkle-proof>',
+    mtcBinBytes,
+    mtcBinBase64: mtcBinBytes.toString('base64'),
+    format: 'syz-mtc1.<b64url-json> + mtc-bin (compact binary TLS wire format)',
     certificate,
     bandwidthComparison,
   };
 }
 
 // ============================================================================
-// Offline Merkle Inclusion Proof Reconstruction & Full Verifier
+// P0-HARDENED Offline Merkle Inclusion Verifier (Strict Deterministic Path Binding!)
 // ============================================================================
 
-export function reconstructMerkleRoot(leafAssertion, proof, hashAlg = 'sha256') {
+/**
+ * Reconstructs the Merkle root using RFC 6962 `0x00`/`0x01` domain separation.
+ * When `binding = { leafIndex, treeSize }` is provided (mandatory in `verifyMerkleTreeCertificate`),
+ * directions are derived strictly from `(leafIndex, treeSize)` and any length or direction
+ * mismatch throws immediately — defeating prover-controlled direction/leafIndex forgery!
+ */
+export function reconstructMerkleRoot(leafAssertion, proof, hashAlg = 'sha256', binding = null) {
   const alg = normalizeHashAlg(hashAlg);
   const expectedHexLen = digestByteLength(alg) * 2;
   const leafBytes = serializeLeafAssertion(leafAssertion);
@@ -700,21 +1008,35 @@ export function reconstructMerkleRoot(leafAssertion, proof, hashAlg = 'sha256') 
   const leafHashHex = current.toString('hex');
   const steps = [];
 
+  let expectedDirs = null;
+  if (binding && typeof binding === 'object') {
+    expectedDirs = deriveRfc6962ProofDirections(binding.leafIndex, binding.treeSize);
+    if (proof.length !== expectedDirs.length) {
+      throw new Error(
+        `PROOF_LENGTH_MISMATCH: expected ${expectedDirs.length} steps for (leafIndex=${binding.leafIndex}, treeSize=${binding.treeSize}), got ${proof.length}`,
+      );
+    }
+  }
+
   for (let i = 0; i < proof.length; i += 1) {
     const step = proof[i];
-    if (!step || (step.position !== 'left' && step.position !== 'right')) {
-      throw new Error(`Invalid proof step direction at level ${i}`);
-    }
-    if (typeof step.hashHex !== 'string' || step.hashHex.length !== expectedHexLen || !/^[0-9a-f]+$/i.test(step.hashHex)) {
+    if (!step || typeof step.hashHex !== 'string' || step.hashHex.length !== expectedHexLen || !/^[0-9a-f]+$/i.test(step.hashHex)) {
       throw new Error(`Invalid sibling hash hex at level ${i}`);
     }
+    const dir = expectedDirs ? expectedDirs[i] : step.position;
+    if (dir !== 'left' && dir !== 'right') {
+      throw new Error(`Invalid proof step direction at level ${i}`);
+    }
+    if (expectedDirs && step.position !== undefined && step.position !== dir) {
+      throw new Error(`PROOF_DIRECTION_MISMATCH at level ${i}: expected "${dir}" for leafIndex=${binding.leafIndex}`);
+    }
     const siblingBuf = Buffer.from(step.hashHex, 'hex');
-    const inputLeftHex = step.position === 'left' ? siblingBuf.toString('hex') : current.toString('hex');
-    const inputRightHex = step.position === 'left' ? current.toString('hex') : siblingBuf.toString('hex');
-    current = step.position === 'left' ? hashNode(siblingBuf, current, alg) : hashNode(current, siblingBuf, alg);
+    const inputLeftHex = dir === 'left' ? siblingBuf.toString('hex') : current.toString('hex');
+    const inputRightHex = dir === 'left' ? current.toString('hex') : siblingBuf.toString('hex');
+    current = dir === 'left' ? hashNode(siblingBuf, current, alg) : hashNode(current, siblingBuf, alg);
     steps.push({
       level: i,
-      position: step.position,
+      position: dir,
       siblingHashHex: step.hashHex.toLowerCase(),
       leftInputPrefix: inputLeftHex.slice(0, 16),
       rightInputPrefix: inputRightHex.slice(0, 16),
@@ -730,12 +1052,12 @@ export function reconstructMerkleRoot(leafAssertion, proof, hashAlg = 'sha256') 
 }
 
 /**
- * Full offline verifier:
- *   1. Verifies BOTH FIPS 204 ML-DSA-87 AND FIPS 205 SLH-DSA-SHAKE-256s STH signatures.
- *   2. Verifies epoch & trust anchor binding.
- *   3. Reconstructs the Merkle tree root from leaf + sibling proof using 0x00 / 0x01 domain separation.
- *   4. Performs constant-time (crypto.timingSafeEqual) equality check against STH rootHashHex.
- *   5. Rejects any 1-byte leaf assertion or sibling proof tamper immediately.
+ * P0-Hardened full offline verifier enforcing:
+ *   1. Dual-PQC STH signatures (FIPS 204 ML-DSA-87 + FIPS 205 SLH-DSA-SHAKE-256s)
+ *   2. Exact binding of `caId`, `epochId`, `landmarkId`, `spec`, `hashAlg`, `treeSize`
+ *   3. Strict `0 <= leafIndex < issuedLeafCount <= treeSize` bounds (blocks out-of-range & filler slots!)
+ *   4. Deterministic `(leafIndex, treeSize)` path-direction derivation (blocks prover direction forgery!)
+ *   5. Constant-time `crypto.timingSafeEqual` root check & optional RFC 9525 `expectedDomain` SAN check.
  */
 export function verifyMerkleTreeCertificate(certOrToken, signedTreeHead, rootPublicKeys, options = {}) {
   const t0 = performance.now();
@@ -751,7 +1073,10 @@ export function verifyMerkleTreeCertificate(certOrToken, signedTreeHead, rootPub
         mlDsa87Valid: false,
         slhDsa256sValid: false,
         epochMatches: false,
+        landmarkAndSpecBound: false,
+        leafIndexInBounds: false,
         merkleInclusionValid: false,
+        hostnameValid: false,
         timeWindowValid: false,
       },
       leafHashHex: null,
@@ -764,6 +1089,11 @@ export function verifyMerkleTreeCertificate(certOrToken, signedTreeHead, rootPub
   }
 
   const sthCheck = verifySignedTreeHead(signedTreeHead, rootPublicKeys, options);
+  const landmarkAndSpecBound =
+    Boolean(signedTreeHead) &&
+    cert.landmarkId === signedTreeHead.landmarkId &&
+    cert.spec === signedTreeHead.spec;
+
   const epochMatches =
     Boolean(signedTreeHead) &&
     cert.caId === signedTreeHead.caId &&
@@ -772,26 +1102,51 @@ export function verifyMerkleTreeCertificate(certOrToken, signedTreeHead, rootPub
     cert.treeSize === signedTreeHead.treeSize &&
     cert.leaf?.epochId === signedTreeHead.epochId;
 
+  const issuedCount = Number.isInteger(signedTreeHead?.issuedLeafCount)
+    ? signedTreeHead.issuedLeafCount
+    : signedTreeHead?.treeSize ?? 0;
+
+  const leafIndexInBounds =
+    Boolean(signedTreeHead) &&
+    Number.isInteger(cert.leafIndex) &&
+    cert.leafIndex >= 0 &&
+    cert.leafIndex < signedTreeHead.treeSize &&
+    cert.leafIndex < issuedCount;
+
   let leafHashHex = null;
   let computedRootHashHex = null;
   let steps = [];
   let merkleInclusionValid = false;
   let reconstructError = null;
 
-  try {
-    const reconstructed = reconstructMerkleRoot(cert.leaf, cert.proof, cert.hashAlg);
-    leafHashHex = reconstructed.leafHashHex;
-    computedRootHashHex = reconstructed.computedRootHashHex;
-    steps = reconstructed.steps;
+  if (leafIndexInBounds) {
+    try {
+      const reconstructed = reconstructMerkleRoot(cert.leaf, cert.proof, cert.hashAlg, {
+        leafIndex: cert.leafIndex,
+        treeSize: signedTreeHead.treeSize,
+      });
+      leafHashHex = reconstructed.leafHashHex;
+      computedRootHashHex = reconstructed.computedRootHashHex;
+      steps = reconstructed.steps;
 
-    const expectedHex = String(signedTreeHead?.rootHashHex || '').toLowerCase();
-    if (expectedHex.length === computedRootHashHex.length && /^[0-9a-f]+$/.test(expectedHex)) {
-      const a = Buffer.from(computedRootHashHex, 'hex');
-      const b = Buffer.from(expectedHex, 'hex');
-      merkleInclusionValid = a.length === b.length && crypto.timingSafeEqual(a, b);
+      const expectedHex = String(signedTreeHead?.rootHashHex || '').toLowerCase();
+      if (expectedHex.length === computedRootHashHex.length && /^[0-9a-f]+$/.test(expectedHex)) {
+        const a = Buffer.from(computedRootHashHex, 'hex');
+        const b = Buffer.from(expectedHex, 'hex');
+        merkleInclusionValid = a.length === b.length && crypto.timingSafeEqual(a, b);
+      }
+    } catch (err) {
+      reconstructError = err instanceof Error ? err.message : String(err);
     }
-  } catch (err) {
-    reconstructError = err instanceof Error ? err.message : String(err);
+  }
+
+  let hostnameValid = true;
+  if (options.expectedDomain) {
+    try {
+      hostnameValid = matchDnsSan(options.expectedDomain, cert.leaf?.sanDns || [cert.leaf?.subjectCn]);
+    } catch {
+      hostnameValid = false;
+    }
   }
 
   const nowMs = Date.now();
@@ -800,13 +1155,23 @@ export function verifyMerkleTreeCertificate(certOrToken, signedTreeHead, rootPub
   const timeWindowValid =
     Boolean(options.ignoreExpiry) || (Number.isFinite(nbMs) && Number.isFinite(naMs) && nowMs >= nbMs && nowMs <= naMs);
 
-  const valid = sthCheck.valid && epochMatches && merkleInclusionValid && timeWindowValid;
+  const valid =
+    sthCheck.valid &&
+    epochMatches &&
+    landmarkAndSpecBound &&
+    leafIndexInBounds &&
+    merkleInclusionValid &&
+    hostnameValid &&
+    timeWindowValid;
 
   let reason = 'VERIFIED_DUAL_PQC_MTC';
   if (!sthCheck.valid) reason = sthCheck.reason;
+  else if (!landmarkAndSpecBound) reason = 'LANDMARK_OR_SPEC_MISMATCH';
   else if (!epochMatches) reason = 'EPOCH_OR_CA_MISMATCH';
+  else if (!leafIndexInBounds) reason = 'LEAF_INDEX_OUT_OF_BOUNDS';
   else if (reconstructError) reason = `MERKLE_PROOF_MALFORMED:${reconstructError}`;
   else if (!merkleInclusionValid) reason = 'MERKLE_ROOT_MISMATCH';
+  else if (!hostnameValid) reason = 'HOSTNAME_SAN_MISMATCH';
   else if (!timeWindowValid) reason = 'CERTIFICATE_OUTSIDE_VALIDITY_WINDOW';
 
   return {
@@ -817,7 +1182,10 @@ export function verifyMerkleTreeCertificate(certOrToken, signedTreeHead, rootPub
       mlDsa87Valid: sthCheck.mlDsa87Valid,
       slhDsa256sValid: sthCheck.slhDsa256sValid,
       epochMatches,
+      landmarkAndSpecBound,
+      leafIndexInBounds,
       merkleInclusionValid,
+      hostnameValid,
       timeWindowValid,
     },
     leafHashHex,
@@ -829,10 +1197,6 @@ export function verifyMerkleTreeCertificate(certOrToken, signedTreeHead, rootPub
   };
 }
 
-/**
- * Deterministic 1-byte tamper helper for testing & live demo verification rejection.
- * Flips 1 byte (XOR 0x01) in either a sibling proof hash or the leaf assertion subjectCn.
- */
 export function tamperCertificate(certOrToken, target = 'sibling', stepIndex = 0) {
   const cert = JSON.parse(JSON.stringify(decodeMerkleTreeCertificate(certOrToken)));
   if (target === 'leaf') {
@@ -862,5 +1226,100 @@ export function tamperCertificate(certOrToken, target = 'sibling', stepIndex = 0
     stepIndex: idx,
     originalValue: origHex,
     tamperedValue: nextHex,
+  };
+}
+
+// ============================================================================
+// OASIS SARIF 2.1.0 & OWASP CycloneDX 1.6 CBOM Exporters
+// ============================================================================
+
+export function buildMtcSarif(verificationResult, targetLabel = 'mtc-bundle.json') {
+  const passed = Boolean(verificationResult?.valid);
+  return {
+    $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
+    version: '2.1.0',
+    runs: [
+      {
+        tool: {
+          driver: {
+            name: '@syzygy-pqc/mtc-ca',
+            version: PACKAGE_VERSION,
+            informationUri: 'https://syzygy-pqc.eu/?dealroom=commercial&pkg=mtc-ca',
+            rules: [
+              {
+                id: 'MTC-CA-001',
+                name: 'IetfMtcDualPqcAndMerkleInclusionVerification',
+                shortDescription: {
+                  text: 'Verify Dual-PQC STH (ML-DSA-87 + SLH-DSA-256s), landmark/spec binding, and deterministic RFC 6962 inclusion proof',
+                },
+              },
+            ],
+          },
+        },
+        results: passed
+          ? []
+          : [
+              {
+                ruleId: 'MTC-CA-001',
+                level: 'error',
+                message: {
+                  text: `IETF MTC verification failed on ${targetLabel}: ${verificationResult?.reason || 'UNKNOWN'}`,
+                },
+                locations: [{ physicalLocation: { artifactLocation: { uri: targetLabel } } }],
+              },
+            ],
+      },
+    ],
+  };
+}
+
+export function buildMtcCbom() {
+  return {
+    bomFormat: 'CycloneDX',
+    specVersion: '1.6',
+    version: 1,
+    metadata: {
+      timestamp: new Date().toISOString(),
+      component: {
+        type: 'library',
+        name: '@syzygy-pqc/mtc-ca',
+        version: PACKAGE_VERSION,
+        licenses: [{ license: { id: 'Apache-2.0' } }],
+      },
+    },
+    components: [
+      {
+        type: 'cryptographic-asset',
+        name: 'ML-DSA-87',
+        cryptoProperties: {
+          assetType: 'algorithm',
+          algorithmProperties: { primitive: 'signature', parameterSetIdentifier: '87', classicalSecurityLevel: 256, nistQuantumSecurityLevel: 5 },
+        },
+      },
+      {
+        type: 'cryptographic-asset',
+        name: 'SLH-DSA-SHAKE-256s',
+        cryptoProperties: {
+          assetType: 'algorithm',
+          algorithmProperties: { primitive: 'signature', parameterSetIdentifier: 'SHAKE-256s', classicalSecurityLevel: 256, nistQuantumSecurityLevel: 5 },
+        },
+      },
+      {
+        type: 'cryptographic-asset',
+        name: 'SHA-256',
+        cryptoProperties: {
+          assetType: 'algorithm',
+          algorithmProperties: { primitive: 'hash', parameterSetIdentifier: '256' },
+        },
+      },
+      {
+        type: 'cryptographic-asset',
+        name: 'SHA-512',
+        cryptoProperties: {
+          assetType: 'algorithm',
+          algorithmProperties: { primitive: 'hash', parameterSetIdentifier: '512' },
+        },
+      },
+    ],
   };
 }

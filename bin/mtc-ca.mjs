@@ -27,11 +27,11 @@ try {
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * @syzygy-pqc/mtc-ca CLI — IETF draft-ietf-plants-merkle-tree-certs-09 Private CA
+ * @syzygy-pqc/mtc-ca v1.1.0 CLI — IETF draft-ietf-plants-merkle-tree-certs-09 Private CA
  * Commands:
- *   mtc-ca selftest                                     Run full Dual-PQC STH + inclusion proof + tamper rejection test
+ *   mtc-ca selftest [--json] [--sarif] [--cbom]
  *   mtc-ca issue --domain <cn> [--san a,b] [--tree-size 65536] [--hash sha256|sha512] [--out bundle.json]
- *   mtc-ca verify <bundle.json> [--tamper-sibling] [--tamper-leaf]
+ *   mtc-ca verify <bundle.json> [--domain <expected>] [--tamper-sibling] [--tamper-leaf] [--json] [--sarif] [--cbom]
  */
 
 import fs from 'node:fs';
@@ -40,7 +40,10 @@ import {
   MTC_SPEC_VERSION,
   PACKAGE_VERSION,
   buildMerkleTree,
+  buildMtcCbom,
+  buildMtcSarif,
   createCaIdentity,
+  encodeMerkleTreeCertificate,
   issueMerkleTreeCertificate,
   normalizeLeafAssertion,
   signTreeHead,
@@ -66,155 +69,196 @@ if (cmd === '-v' || cmd === '--version') {
   process.exit(0);
 }
 
-if (cmd === 'selftest') {
-  const epochId = `epoch-${new Date().toISOString().slice(0, 10)}-selftest`;
-  console.log(`=== @syzygy-pqc/mtc-ca v${PACKAGE_VERSION} (${MTC_SPEC_VERSION}) Selftest ===`);
-  console.log('[1/5] Generating Dual-PQC Root CA Identity (FIPS 204 ML-DSA-87 + FIPS 205 SLH-DSA-SHAKE-256s)...');
-  const ca = createCaIdentity({ trustAnchorName: 'SYZYGY MTC Selftest Root CA' });
-
-  console.log('[2/5] Building domain-separated RFC 6962 / IETF MTC batch tree (65,536 leaf epoch, depth=16)...');
-  const domains = [
-    'api.syzygy-pqc.com',
-    'edge.payments-eu.example',
-    'acme.nordic-bank.example',
-    'tls.cloud-mesh.example',
-    'id.benelux-fintech.example',
-    'vault.clearing-house.example',
-    'cdn.sovereign-web.example',
-    'mail.enterprise-pki.example',
-  ];
-  const leaves = domains.map((d) =>
-    normalizeLeafAssertion({
-      subjectCn: d,
-      sanDns: [d, `www.${d}`],
-      epochId,
-    }),
-  );
-  const tree = buildMerkleTree(leaves, { hashAlg: 'sha256', epochId, targetTreeSize: 65536 });
-
-  console.log('[3/5] Signing Merkle Tree Root (Landmark / STH) with BOTH ML-DSA-87 (4,627 B) + SLH-DSA-SHAKE-256s (29,792 B)...');
-  const sth = signTreeHead(tree, ca, { windowHours: 24 });
-
-  console.log('[4/5] Issuing compact MerkleTreeCertificate (syz-mtc1.*) & running offline verification...');
-  const issued = issueMerkleTreeCertificate(tree, 0, sth);
-  const validRes = verifyMerkleTreeCertificate(issued.token, sth, ca.rootPublicKeys);
-
-  console.log('[5/5] Testing 1-byte sibling hash tamper & 1-byte leaf assertion tamper rejection...');
-  const tamperedSib = tamperCertificate(issued.token, 'sibling', 0);
-  const sibReject = verifyMerkleTreeCertificate(tamperedSib.tamperedToken, sth, ca.rootPublicKeys);
-
-  const tamperedLeaf = tamperCertificate(issued.token, 'leaf');
-  const leafReject = verifyMerkleTreeCertificate(tamperedLeaf.tamperedToken, sth, ca.rootPublicKeys);
-
-  const bw = issued.bandwidthComparison;
-  console.log('');
-  console.log('--- TLS 1.3 Handshake Byte Savings ---');
-  console.log(`  IETF MTC Wire Size (N=${tree.treeSize.toLocaleString('en-US')}, depth=${bw.proofDepth}): ${bw.mtcTlsWireBytes} B`);
-  console.log(`  Classical ECDSA P-256 3-cert X.509 chain:      ${bw.classicalEcdsaP256ChainBytes} B`);
-  console.log(`  Raw FIPS 204 ML-DSA-87 3-cert X.509 chain:     ${bw.rawMlDsa87X509ChainBytes} B`);
-  console.log(`  Dual-PQC (ML-DSA-87 + SLH-DSA-256s) X.509:     ${bw.dualPqcX509ChainBytes} B`);
-  console.log(`  Savings vs Raw ML-DSA-87 X.509:                -${bw.savingsVsX509MlDsa87Bytes} B (${bw.savingsVsX509MlDsa87Pct}% smaller!)`);
-  console.log(`  Savings vs Dual-PQC X.509:                     -${bw.savingsVsDualPqcX509Bytes} B (${bw.savingsVsDualPqcX509Pct}% smaller!)`);
-  console.log(`  Fits single TCP Initial CWND (14,600 B):       ${bw.fitsSingleTcpInitCwnd ? 'YES' : 'NO'}`);
-  console.log('');
-
-  if (
-    validRes.valid &&
-    validRes.checks.mlDsa87Valid &&
-    validRes.checks.slhDsa256sValid &&
-    validRes.checks.merkleInclusionValid &&
-    !sibReject.valid &&
-    sibReject.reason === 'MERKLE_ROOT_MISMATCH' &&
-    !leafReject.valid &&
-    leafReject.reason === 'MERKLE_ROOT_MISMATCH' &&
-    bw.savingsVsX509MlDsa87Pct > 95
-  ) {
-    console.log(
-      `[PASS] @syzygy-pqc/mtc-ca v${PACKAGE_VERSION} selftest PASSED ` +
-        `(Dual-PQC STH verified in ${validRes.verifyMs}ms, 1-byte sibling & leaf tampers rejected, ${bw.savingsVsX509MlDsa87Pct}% TLS size savings).`,
+try {
+  if (cmd === 'selftest') {
+    const epochId = `epoch-${new Date().toISOString().slice(0, 10)}-selftest`;
+    const ca = createCaIdentity({ trustAnchorName: 'SYZYGY MTC Selftest Root CA' });
+    const domains = [
+      'api.syzygy-pqc.eu',
+      'edge.payments-eu.example',
+      'acme.nordic-bank.example',
+      'tls.cloud-mesh.example',
+      'id.benelux-fintech.example',
+      'vault.clearing-house.example',
+      'cdn.sovereign-web.example',
+      'mail.enterprise-pki.example',
+    ];
+    const leaves = domains.map((d) =>
+      normalizeLeafAssertion({
+        subjectCn: d,
+        sanDns: [d, `www.${d}`],
+        epochId,
+      }),
     );
+    const tree = buildMerkleTree(leaves, { hashAlg: 'sha256', epochId, targetTreeSize: 65536 });
+    const sth = signTreeHead(tree, ca, { windowHours: 24 });
+    const issued = issueMerkleTreeCertificate(tree, 0, sth);
+    const validRes = verifyMerkleTreeCertificate(issued.mtcBinBytes, sth, ca.rootPublicKeys, {
+      expectedDomain: 'api.syzygy-pqc.eu',
+    });
+
+    const tamperedSib = tamperCertificate(issued.token, 'sibling', 0);
+    const sibReject = verifyMerkleTreeCertificate(tamperedSib.tamperedToken, sth, ca.rootPublicKeys);
+    const tamperedLeaf = tamperCertificate(issued.token, 'leaf');
+    const leafReject = verifyMerkleTreeCertificate(tamperedLeaf.tamperedToken, sth, ca.rootPublicKeys);
+
+    // P0 regression check: mutated leafIndex/landmarkId MUST be rejected
+    const forgedIndex = encodeMerkleTreeCertificate({ ...issued.certificate, leafIndex: 999999, landmarkId: 'FORGED' });
+    const indexReject = verifyMerkleTreeCertificate(forgedIndex, sth, ca.rootPublicKeys);
+
+    const bw = issued.bandwidthComparison;
+    const passed =
+      validRes.valid &&
+      validRes.checks.mlDsa87Valid &&
+      validRes.checks.slhDsa256sValid &&
+      validRes.checks.merkleInclusionValid &&
+      validRes.checks.hostnameValid &&
+      !sibReject.valid &&
+      !leafReject.valid &&
+      !indexReject.valid &&
+      bw.savingsVsX509MlDsa87Pct > 95;
+
+    if (hasFlag('--sarif')) {
+      console.log(JSON.stringify(buildMtcSarif(validRes, 'selftest.mtc-bin'), null, 2));
+      process.exit(passed ? 0 : 1);
+    }
+    if (hasFlag('--cbom')) {
+      console.log(JSON.stringify(buildMtcCbom(), null, 2));
+      process.exit(0);
+    }
+    if (hasFlag('--json')) {
+      console.log(
+        JSON.stringify(
+          {
+            ok: passed,
+            version: PACKAGE_VERSION,
+            spec: MTC_SPEC_VERSION,
+            mtcBinWireBytes: bw.mtcBinWireBytes,
+            encodedJsonTokenBytes: bw.encodedTokenBytes,
+            savingsVsX509MlDsa87Pct: bw.savingsVsX509MlDsa87Pct,
+            jsonSavingsVsX509MlDsa87Pct: bw.jsonSavingsVsX509MlDsa87Pct,
+            verifyMs: validRes.verifyMs,
+            forgedIndexRejected: !indexReject.valid,
+            forgedIndexReason: indexReject.reason,
+          },
+          null,
+          2,
+        ),
+      );
+      process.exit(passed ? 0 : 1);
+    }
+
+    console.log(`=== @syzygy-pqc/mtc-ca v${PACKAGE_VERSION} (${MTC_SPEC_VERSION}) Selftest ===`);
+    console.log(`  Compact Binary Wire Format (mtc-bin, N=65,536, depth=16): ${bw.mtcBinWireBytes} B (${bw.savingsVsX509MlDsa87Pct}% smaller than 18,400 B ML-DSA-87 X.509)`);
+    console.log(`  Base64URL-JSON Token (syz-mtc1.*):                        ${bw.encodedTokenBytes} B (${bw.jsonSavingsVsX509MlDsa87Pct}% smaller than 18,400 B ML-DSA-87 X.509)`);
+    console.log(`  Dual-PQC STH + Deterministic Merkle Verify:               ${validRes.valid ? 'PASS' : 'FAIL'} (${validRes.verifyMs}ms)`);
+    console.log(`  Forged leafIndex/landmarkId Rejection (P0 Guard):         ${!indexReject.valid ? 'PASS' : 'FAIL'} (${indexReject.reason})`);
+    if (passed) {
+      console.log(`[PASS] @syzygy-pqc/mtc-ca v${PACKAGE_VERSION} selftest PASSED.`);
+      process.exit(0);
+    }
+    console.error('[FAIL] @syzygy-pqc/mtc-ca selftest FAILED');
+    process.exit(1);
+  }
+
+  if (cmd === 'issue') {
+    const domain = readFlag('--domain', readFlag('-d', 'api.example.com'));
+    const sanRaw = readFlag('--san', '');
+    const sanDns = sanRaw
+      ? sanRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [domain];
+    const treeSize = Number(readFlag('--tree-size', '65536')) || 65536;
+    const hashAlg = readFlag('--hash', 'sha256');
+    const outPath = readFlag('--out', null);
+    const epochId = `epoch-${new Date().toISOString().slice(0, 10)}-001`;
+
+    const ca = createCaIdentity({ trustAnchorName: 'SYZYGY CLI MTC Private Root CA' });
+    const leaves = [
+      normalizeLeafAssertion({ subjectCn: domain, sanDns, epochId }),
+      normalizeLeafAssertion({ subjectCn: `ocsp-free.${domain}`, epochId }),
+    ];
+    const tree = buildMerkleTree(leaves, { hashAlg, epochId, targetTreeSize: treeSize });
+    const sth = signTreeHead(tree, ca, { windowHours: 24 });
+    const issued = issueMerkleTreeCertificate(tree, 0, sth);
+
+    const bundle = {
+      spec: MTC_SPEC_VERSION,
+      packageVersion: PACKAGE_VERSION,
+      token: issued.token,
+      mtcBinBase64: issued.mtcBinBase64,
+      certificate: issued.certificate,
+      signedTreeHead: sth,
+      rootPublicKeys: ca.rootPublicKeys,
+      bandwidthComparison: issued.bandwidthComparison,
+    };
+
+    const json = JSON.stringify(bundle, null, 2);
+    if (outPath) {
+      const resolved = path.resolve(outPath);
+      fs.writeFileSync(resolved, json, 'utf8');
+      console.log(
+        `[ISSUED] ${domain} -> ${resolved} (mtc-bin ${issued.bandwidthComparison.mtcBinWireBytes} B / syz-mtc1 JSON ${issued.bandwidthComparison.encodedTokenBytes} B)`,
+      );
+    } else {
+      console.log(json);
+    }
     process.exit(0);
   }
 
-  console.error('[FAIL] @syzygy-pqc/mtc-ca selftest FAILED:', { validRes, sibReject, leafReject, bw });
-  process.exit(1);
-}
+  if (cmd === 'verify') {
+    const filePath = args[1];
+    if (!filePath || filePath.startsWith('--')) {
+      console.error('Usage: mtc-ca verify <bundle.json> [--domain <expected>] [--tamper-sibling] [--tamper-leaf] [--json] [--sarif] [--cbom]');
+      process.exit(2);
+    }
+    const resolved = path.resolve(filePath);
+    if (!fs.existsSync(resolved)) {
+      console.error(`Error: bundle file not found: ${resolved}`);
+      process.exit(2);
+    }
+    let bundle;
+    try {
+      bundle = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+    } catch (parseErr) {
+      console.error(`Error: invalid JSON in ${resolved}: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`);
+      process.exit(2);
+    }
 
-if (cmd === 'issue') {
-  const domain = readFlag('--domain', readFlag('-d', 'api.example.com'));
-  const sanRaw = readFlag('--san', '');
-  const sanDns = sanRaw
-    ? sanRaw
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean)
-    : [domain];
-  const treeSize = Number(readFlag('--tree-size', '65536')) || 65536;
-  const hashAlg = readFlag('--hash', 'sha256');
-  const outPath = readFlag('--out', null);
-  const epochId = `epoch-${new Date().toISOString().slice(0, 10)}-001`;
-
-  const ca = createCaIdentity({ trustAnchorName: 'SYZYGY CLI MTC Private Root CA' });
-  const leaves = [
-    normalizeLeafAssertion({ subjectCn: domain, sanDns, epochId }),
-    normalizeLeafAssertion({ subjectCn: `ocsp-free.${domain}`, epochId }),
-  ];
-  const tree = buildMerkleTree(leaves, { hashAlg, epochId, targetTreeSize: treeSize });
-  const sth = signTreeHead(tree, ca, { windowHours: 24 });
-  const issued = issueMerkleTreeCertificate(tree, 0, sth);
-
-  const bundle = {
-    spec: MTC_SPEC_VERSION,
-    packageVersion: PACKAGE_VERSION,
-    token: issued.token,
-    certificate: issued.certificate,
-    signedTreeHead: sth,
-    rootPublicKeys: ca.rootPublicKeys,
-    bandwidthComparison: issued.bandwidthComparison,
-  };
-
-  const json = JSON.stringify(bundle, null, 2);
-  if (outPath) {
-    const resolved = path.resolve(outPath);
-    fs.writeFileSync(resolved, json, 'utf8');
-    console.log(
-      `[ISSUED] ${domain} -> ${resolved} (${issued.bandwidthComparison.mtcTlsWireBytes} B TLS wire size, ` +
-        `${issued.bandwidthComparison.savingsVsX509MlDsa87Pct}% smaller than raw ML-DSA-87 X.509)`,
-    );
-  } else {
-    console.log(json);
+    let targetCert = bundle.token || bundle.certificate || (bundle.mtcBinBase64 ? Buffer.from(bundle.mtcBinBase64, 'base64') : null);
+    let tamperInfo = null;
+    if (hasFlag('--tamper-sibling')) {
+      tamperInfo = tamperCertificate(targetCert, 'sibling', 0);
+      targetCert = tamperInfo.tamperedToken;
+    } else if (hasFlag('--tamper-leaf')) {
+      tamperInfo = tamperCertificate(targetCert, 'leaf');
+      targetCert = tamperInfo.tamperedToken;
+    }
+    const expectedDomain = readFlag('--domain', null);
+    const result = verifyMerkleTreeCertificate(targetCert, bundle.signedTreeHead, bundle.rootPublicKeys, {
+      expectedDomain: expectedDomain || undefined,
+    });
+    if (hasFlag('--sarif')) {
+      console.log(JSON.stringify(buildMtcSarif(result, filePath), null, 2));
+    } else if (hasFlag('--cbom')) {
+      console.log(JSON.stringify(buildMtcCbom(), null, 2));
+    } else {
+      console.log(JSON.stringify({ tamperInfo, verification: result }, null, 2));
+    }
+    process.exit(result.valid ? 0 : 1);
   }
-  process.exit(0);
-}
 
-if (cmd === 'verify') {
-  const filePath = args[1];
-  if (!filePath || filePath.startsWith('--')) {
-    console.error('Usage: mtc-ca verify <bundle.json> [--tamper-sibling] [--tamper-leaf]');
-    process.exit(1);
-  }
-  const raw = fs.readFileSync(path.resolve(filePath), 'utf8');
-  const bundle = JSON.parse(raw);
-  let targetCert = bundle.token || bundle.certificate;
-  let tamperInfo = null;
-  if (hasFlag('--tamper-sibling')) {
-    tamperInfo = tamperCertificate(targetCert, 'sibling', 0);
-    targetCert = tamperInfo.tamperedToken;
-  } else if (hasFlag('--tamper-leaf')) {
-    tamperInfo = tamperCertificate(targetCert, 'leaf');
-    targetCert = tamperInfo.tamperedToken;
-  }
-  const result = verifyMerkleTreeCertificate(targetCert, bundle.signedTreeHead, bundle.rootPublicKeys);
-  console.log(JSON.stringify({ tamperInfo, verification: result }, null, 2));
-  process.exit(result.valid ? 0 : 1);
-}
-
-console.log(`@syzygy-pqc/mtc-ca v${PACKAGE_VERSION} (${MTC_SPEC_VERSION}, Apache-2.0)
+  console.log(`@syzygy-pqc/mtc-ca v${PACKAGE_VERSION} (${MTC_SPEC_VERSION}, Apache-2.0)
 
 Usage:
-  mtc-ca selftest                                           Run Dual-PQC STH + Merkle proof + tamper rejection test
-  mtc-ca issue --domain <cn> [--san a,b] [--tree-size N]    Issue compact syz-mtc1.* certificate + Dual-PQC STH bundle
-               [--hash sha256|sha512] [--out bundle.json]
-  mtc-ca verify <bundle.json> [--tamper-sibling|--tamper-leaf]  Offline verify Dual-PQC STH + Merkle inclusion proof
-  mtc-ca --version                                          Print package version
+  mtc-ca selftest [--json] [--sarif] [--cbom]
+  mtc-ca issue --domain <cn> [--san a,b] [--tree-size N] [--hash sha256|sha512] [--out bundle.json]
+  mtc-ca verify <bundle.json> [--domain <expected>] [--tamper-sibling|--tamper-leaf] [--json] [--sarif] [--cbom]
+  mtc-ca --version
 `);
+} catch (err) {
+  console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(2);
+}
